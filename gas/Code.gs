@@ -192,6 +192,15 @@ function doPost(e) {
       return json_({ ok: false, error: '送信でエラーが起きました。お手数ですが、少し時間をおいてもう一度お試しください。' });
     }
   }
+  if (body.action === 'calendar') {
+    // 2027年 運気カレンダー（66,000円／早割55,000円・10名）の申込
+    try {
+      return json_(calendar_(body));
+    } catch (err) {
+      logError_('calendar', err, { name: body && body.name });
+      return json_({ ok: false, error: '送信でエラーが起きました。お手数ですが、少し時間をおいてもう一度お試しください。' });
+    }
+  }
   if (body.action !== 'book') return json_({ ok: false, error: 'unknown action' });
 
   const lock = LockService.getScriptLock();
@@ -1385,6 +1394,210 @@ function kanteiDiscord_(d) {
     title: '📝 トリセツ鑑定書の申込が入りました',
     description: '詳しい内容はメールとシート「' + KANTEI.SHEET_NAME + '」にあります。お支払いのご案内を送ってください。',
     color: 0xC9A961,
+    fields: fields.slice(0, 25),
+    footer: { text: '受付番号 ' + d.id }
+  });
+}
+
+// ============================================================
+// 2027年 運気カレンダーの申込フォーム（2026-12-07 追加）
+// ページは torisetsu-lp/calendar/apply/。「カレンダー申込」シートに記録する
+// 早割の判定はサーバー側の日時（日本時間）で行う
+// ============================================================
+const CAL = {
+  TITLE: '2027年 運気カレンダー',
+  REGULAR: 66000,
+  EARLY: 55000,
+  EARLY_UNTIL: '2026-12-15T23:59:59+09:00',   // 早割の申込締め切り
+  EARLY_PAY_BY: '2026年12月18日（金）',        // 早割のお支払い期限
+  CAPACITY: 10,
+  MAX_PEOPLE: 5,
+  SHEET_NAME: 'カレンダー申込',
+  LEGAL_URL: 'https://satchan-cocoro.github.io/gw-present/legal.html'
+};
+const CAL_HEADERS = ['受付日時', '受付番号', 'お申込者', 'メール', 'SNS', '人数', '金額', '早割',
+                     'トリセツ鑑定書', '特典', 'お支払い方法', 'ステータス', '申込内容', '流入経路', 'データ'];
+
+function calendar_(body) {
+  const name = kStr_(body.name, 60);
+  const email = kStr_(body.email, 120);
+  if (!name) return { ok: false, error: 'お申込者さまのお名前を入力してください' };
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return { ok: false, error: 'メールアドレスの形式をご確認ください' };
+
+  const raw = Array.isArray(body.people) ? body.people : [];
+  if (!raw.length) return { ok: false, error: 'カレンダーに入る方を入力してください' };
+  if (raw.length > CAL.MAX_PEOPLE) return { ok: false, error: '1冊に入れられるのは、ご本人を含めて' + CAL.MAX_PEOPLE + '名までです' };
+
+  const people = [];
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i] || {};
+    const p = {
+      name: kStr_(r.name, 60),
+      relation: i === 0 ? '本人' : kStr_(r.relation, 30),
+      birthday: kStr_(r.birthday, 10),
+      birthtime: kStr_(r.birthtime, 5),
+      birthpref: kStr_(r.birthpref, 10)
+    };
+    const who = i === 0 ? 'ご本人の' : 'ご家族' + i + '人目の';
+    if (!p.name) return { ok: false, error: who + 'お名前を入力してください' };
+    if (!p.relation) return { ok: false, error: who + 'ご本人との関係を選んでください' };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(p.birthday)) return { ok: false, error: who + '生年月日を入力してください' };
+    if (!p.birthpref) return { ok: false, error: who + '生まれた都道府県を選んでください' };
+    people.push(p);
+  }
+  const has = kStr_(body.has, 10);
+  if (has !== '持っている' && has !== '持っていない') return { ok: false, error: 'トリセツ鑑定書をお持ちかどうかを選んでください' };
+  const pay = kStr_(body.pay, 30);
+  if (!pay) return { ok: false, error: 'ご希望のお支払い方法を選んでください' };
+  if (!body.agree) return { ok: false, error: '確認事項のチェックをお願いします' };
+
+  const early = new Date() <= new Date(CAL.EARLY_UNTIL);
+  const d = {
+    id: newId_().slice(0, 8).toUpperCase(),
+    name: name, email: email, sns: kStr_(body.sns, 120), people: people,
+    has: has, gift: has === '持っている' ? '2026年の振り返り' : 'プチ鑑定書',
+    wish: kStr_(body.wish, 3000), pay: pay, early: early,
+    total: early ? CAL.EARLY : CAL.REGULAR,
+    from: cleanFrom_(body.from)
+  };
+  d.text = calendarText_(d);
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = getCalendarSheet_();
+    // 定員：ステータスに「キャンセル」が入っていない行を数える
+    const last = sh.getLastRow();
+    const rows = last > 1 ? sh.getRange(2, CAL_HEADERS.indexOf('ステータス') + 1, last - 1, 1).getValues() : [];
+    const used = rows.filter(function (r) { return String(r[0]).indexOf('キャンセル') < 0; }).length;
+    if (used >= CAL.CAPACITY) return { ok: false, error: '申し訳ありません。定員の' + CAL.CAPACITY + '名に達したため、受付を終了しました。' };
+    sh.appendRow([new Date(), d.id, d.name, d.email, d.sns, people.length, d.total, early ? '早割' : '',
+                  d.has, d.gift, d.pay, '未案内', d.text, d.from, JSON.stringify(d)]);
+  } finally {
+    lock.releaseLock();
+  }
+
+  try { calendarCustomerMail_(d); } catch (err) { logError_('calendar-mail', err, { id: d.id }); }
+  try { calendarAdminMail_(d); } catch (err) { logError_('calendar-admin', err, { id: d.id }); }
+  calendarDiscord_(d);
+
+  return { ok: true, id: d.id, total: d.total, early: early, count: people.length };
+}
+
+function getCalendarSheet_() {
+  const ss = getSheet_().getParent();
+  let sh = ss.getSheetByName(CAL.SHEET_NAME);
+  if (!sh) {
+    sh = ss.insertSheet(CAL.SHEET_NAME);
+    sh.appendRow(CAL_HEADERS);
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1, 1, CAL_HEADERS.length).setFontWeight('bold');
+    sh.setColumnWidth(CAL_HEADERS.indexOf('申込内容') + 1, 420);
+  }
+  return sh;
+}
+
+function calendarText_(d) {
+  const L = [];
+  L.push('■ お申込者：' + d.name + ' 様');
+  L.push('■ メール：' + d.email);
+  if (d.sns) L.push('■ SNS：' + d.sns);
+  L.push('■ 人数：' + d.people.length + '名で1冊');
+  L.push('■ お支払い金額：' + yen_(d.total) + '（税込）' + (d.early ? '　※早割' : ''));
+  L.push('■ ご希望のお支払い方法：' + d.pay);
+  L.push('■ トリセツ鑑定書：' + d.has + '　→ 特典：' + d.gift);
+  d.people.forEach(function (p, i) {
+    L.push('');
+    L.push('━━ ' + (i === 0 ? 'ご本人' : 'ご家族' + i) + '：' + p.name + '（' + p.relation + '）━━');
+    L.push('生年月日：' + kDate_(p.birthday) + '　生まれた時間：' + kTime_(p.birthtime));
+    L.push('生まれた都道府県：' + p.birthpref);
+  });
+  L.push('');
+  L.push('■ 2027年にやってみたいこと・気になっていること：');
+  L.push(d.wish || '—');
+  return L.join('\n');
+}
+
+function calendarCustomerMail_(d) {
+  const lines = [
+    d.name + '様',
+    '',
+    '「' + CAL.TITLE + '」のお申し込み、ありがとうございます！',
+    'さっちゃん（髙橋さつき）です。',
+    '',
+    'お申し込みの内容を受け付けました。',
+    'このあと内容を確認して、お支払いのご案内をメールでお送りしますね。',
+    '（この時点では、まだお支払いは発生していません）',
+    '',
+    '──────────────',
+    '■ ' + CAL.TITLE + '（' + d.people.length + '名で1冊）',
+    '■ お支払い金額：' + yen_(d.total) + '（税込）' + (d.early ? '　※早割' : '')
+  ];
+  if (d.early) lines.push('■ 早割のお支払い期限：' + CAL.EARLY_PAY_BY);
+  lines.push(
+    '■ ご希望のお支払い方法：' + d.pay,
+    '■ 特典：' + d.gift,
+    '■ お届け：2027年1月下旬までに、カレンダー（PDF）と特典をお送りします',
+    '■ Zoom：毎月30分×12回（2027年2月〜2028年1月）',
+    '──────────────',
+    '',
+    '【お申し込み内容の控え】',
+    d.text,
+    '',
+    '内容に間違いがあったときや、追加したいことがあるときは、',
+    'このメールにそのまま返信してくださいね。',
+    '',
+    '2027年を一緒に作戦会議できるのを、楽しみにしています♡',
+    '',
+    CONFIG.FROM_NAME,
+    CONFIG.ADMIN_EMAIL,
+    '受付番号：' + d.id,
+    '特定商取引法に基づく表記：' + CAL.LEGAL_URL
+  );
+  MailApp.sendEmail({
+    to: d.email,
+    subject: '【受付しました】2027年 運気カレンダーのお申し込み（受付番号 ' + d.id + '）',
+    body: lines.join('\n'),
+    name: CONFIG.FROM_NAME,
+    replyTo: CONFIG.ADMIN_EMAIL
+  });
+}
+
+function calendarAdminMail_(d) {
+  MailApp.sendEmail({
+    to: CONFIG.ADMIN_EMAIL,
+    subject: '[カレンダー申込] ' + d.name + '様 ' + d.people.length + '名 ' + yen_(d.total) + (d.early ? '（早割）' : '') + '（' + d.pay + '）',
+    body: [
+      '2027年 運気カレンダーの新しいお申し込みです。',
+      'お支払いのご案内を、' + d.email + ' に送ってください。' + (d.early ? '（早割：お支払い期限 ' + CAL.EARLY_PAY_BY + '）' : ''),
+      '（このメールに返信すると、お客さまに届きます。送ったら、シート「' + CAL.SHEET_NAME + '」のステータスを直してください）',
+      '',
+      d.text,
+      d.from ? ('\n（どこから来たか：' + fromLabel_(d.from) + '）') : '',
+      '',
+      '受付番号：' + d.id
+    ].join('\n'),
+    replyTo: d.email
+  });
+}
+
+function calendarDiscord_(d) {
+  const fields = [
+    fld_('お申込者', d.name + ' 様', true),
+    fld_('人数・金額', d.people.length + '名／' + yen_(d.total) + (d.early ? '（早割）' : ''), true),
+    fld_('お支払い方法', d.pay, true),
+    fld_('特典', d.gift + '（鑑定書を' + d.has + '）', false),
+    fld_('メール', d.email, false)
+  ];
+  d.people.forEach(function (p, i) {
+    fields.push(fld_((i === 0 ? 'ご本人' : 'ご家族' + i) + '：' + p.name,
+      p.relation + '\n' + kDate_(p.birthday) + ' ' + kTime_(p.birthtime) + '・' + p.birthpref, false));
+  });
+  if (d.from) fields.push(fld_('どこから来たか', fromLabel_(d.from), false));
+  notifyDiscord_({
+    title: '🗓 運気カレンダーの申込が入りました',
+    description: '詳しい内容はメールとシート「' + CAL.SHEET_NAME + '」にあります。お支払いのご案内を送ってください。',
+    color: 0x2F9E6A,
     fields: fields.slice(0, 25),
     footer: { text: '受付番号 ' + d.id }
   });
